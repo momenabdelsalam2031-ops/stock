@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f172a">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<title>Kids Galaxy</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--tx:#f1f5f9;--mut:#94a3b8;--ac:#6366f1;--ok:#10b981;--bad:#f43f5e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font-family:system-ui,"Segoe UI",Tahoma,sans-serif;padding:calc(env(safe-area-inset-top) + 8px) 12px 40px}
+header{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+header b{flex:1;font-size:1.15rem}
+#st{font-size:.75rem;color:var(--mut)}
+section{background:var(--card);border-radius:16px;padding:14px;margin-bottom:12px}
+button,input{font:inherit;border-radius:12px;border:0;padding:12px;color:var(--tx);background:#334155}
+input{width:100%;background:#0f172a;border:1px solid #334155}
+button{cursor:pointer}
+.pri{background:var(--ac);font-weight:700}.big{width:100%;margin-top:10px;padding:14px}
+.ghost{width:100%;margin-top:8px;background:transparent;color:var(--mut)}
+.row{display:flex;gap:8px;margin-top:8px}.row>input{flex:1}
+video{width:100%;border-radius:12px;max-height:280px;object-fit:cover;background:#000}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}
+.grid div{background:#0f172a;border-radius:12px;padding:8px;text-align:center}
+.grid small{display:block;color:var(--mut)}.grid b{font-size:1.4rem}
+.seg{display:flex;gap:6px}.seg button{flex:1;padding:10px 4px;font-size:.85rem}.seg .on{background:var(--ac)}
+.mut{color:var(--mut);font-size:.85rem}
+h2{margin:0 0 4px;font-size:1.1rem}
+#toast{position:fixed;bottom:20px;left:12px;right:12px;padding:12px;border-radius:12px;background:var(--ok);text-align:center;display:none;z-index:9}
+label{display:block;margin:8px 0 4px;color:var(--mut);font-size:.85rem}
+</style>
+</head>
+<body>
+<header><b>🪐 Kids Galaxy</b><button id="bSync" title="مزامنة">🔄</button><button id="bSet" title="إعدادات">⚙️</button></header>
+<div id="st"></div>
+
+<section id="cfgBox" hidden>
+  <label>رابط Supabase (Project URL)</label><input id="cUrl" dir="ltr" placeholder="https://xxxx.supabase.co">
+  <label>مفتاح anon public</label><input id="cKey" dir="ltr" type="password">
+  <label>كلمة المزامنة (نفس اللي في ملف SQL)</label><input id="cPass" type="password">
+  <label>اسم الجهاز (اختياري)</label><input id="cDev" placeholder="موبايل المخزن">
+  <button id="cSave" class="pri big">حفظ ومزامنة</button>
+</section>
+
+<section>
+  <video id="vid" playsinline muted hidden></video>
+  <button id="bCam" class="pri big" style="margin-top:0">📷 مسح بالكاميرا</button>
+  <div class="row"><input id="manual" placeholder="أو اكتب الكود / SKU" autocapitalize="characters" autocomplete="off"><button id="bGo">بحث</button></div>
+</section>
+
+<section id="card" hidden></section>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const LS = {
+  get: (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d; } catch { return d; } },
+  set: (k, v) => localStorage.setItem(k, JSON.stringify(v))
+};
+let cfg = LS.get('kg_cfg', {}), prods = LS.get('kg_prods', []), queue = LS.get('kg_queue', []), last = LS.get('kg_last', '');
+let cur = null, curOp = 'add', stream = null, timer = null, syncing = false;
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function toast(m, bad) {
+  const t = $('#toast'); t.textContent = m; t.style.background = bad ? 'var(--bad)' : 'var(--ok)'; t.style.display = 'block';
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.style.display = 'none', 2600);
+}
+function status() {
+  $('#st').textContent = `${navigator.onLine ? '🟢 متصل' : '🔴 أوفلاين'} · عمليات معلّقة: ${queue.length} · آخر مزامنة: ${last || '—'}${syncing ? ' · جاري المزامنة...' : ''}`;
+}
+function delta(sku) {
+  let m = 0, t = 0;
+  for (const o of queue) if (o.sku === sku) { if (o.op === 'add') m += o.qty; else { m -= o.qty; if (o.op === 'out_amazon') t += o.qty; } }
+  return { m, t };
+}
+function find(code) {
+  const c = code.trim().toUpperCase();
+  return prods.find(p => String(p.sku).toUpperCase() === c || String(p.barcode || '').toUpperCase() === c ||
+    String(p.aliases || '').toUpperCase().split(',').map(x => x.trim()).includes(c));
+}
+async function rpc(fn, body) {
+  const r = await fetch(cfg.url.replace(/\/$/, '') + '/rest/v1/rpc/' + fn, {
+    method: 'POST',
+    headers: { apikey: cfg.key, Authorization: 'Bearer ' + cfg.key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ p_pass: cfg.pass, ...body })
+  });
+  if (!r.ok) throw new Error((await r.text()).slice(0, 100));
+  const txt = await r.text(); return txt ? JSON.parse(txt) : null;
+}
+async function sync(quiet) {
+  if (syncing) return;
+  if (!cfg.url || !cfg.key || !cfg.pass) { status(); return; }
+  if (!navigator.onLine) { if (!quiet) toast('مفيش إنترنت، العمليات محفوظة وهتتبعت لما النت يرجع', 1); status(); return; }
+  syncing = true; status();
+  try {
+    if (queue.length) {
+      const sent = queue.slice();
+      await rpc('kg_push_ops', { p_ops: sent });
+      queue = queue.filter(o => !sent.some(s => s.id === o.id)); LS.set('kg_queue', queue);
+    }
+    prods = await rpc('kg_get_products', {}); LS.set('kg_prods', prods);
+    last = new Date().toLocaleString('ar-EG'); LS.set('kg_last', last);
+    if (cur) cur = find(cur.sku) || cur;
+    if (!quiet) toast('تمت المزامنة ✅');
+  } catch (e) { toast('فشلت المزامنة: ' + e.message, 1); }
+  syncing = false; status(); showCard();
+}
+function showCard() {
+  const c = $('#card');
+  if (!cur) { c.hidden = true; return; }
+  const d = delta(cur.sku), m = cur.stock_main + d.m, t = cur.stock_transit + d.t;
+  c.hidden = false;
+  c.innerHTML = `<h2>${esc(cur.name)}</h2><div class="mut">SKU: ${esc(cur.sku)}</div>
+  <div class="grid"><div><small>🏠 شخصي</small><b>${m}</b></div><div><small>📦 أمازون</small><b>${cur.stock_fba}</b></div><div><small>🚚 بالطريق</small><b>${t}</b></div></div>
+  <div class="seg" id="seg">
+    <button data-op="add">➕ إضافة</button><button data-op="out_amazon">🚚 شحن لأمازون</button><button data-op="out_direct">🛒 صرف/بيع</button>
+  </div>
+  <div class="row"><button id="qm">−</button><input id="qty" type="number" min="1" value="1" inputmode="numeric" style="text-align:center"><button id="qp">+</button></div>
+  <button id="bOk" class="pri big">تأكيد</button><button id="bX" class="ghost">إلغاء</button>`;
+  const paint = () => document.querySelectorAll('#seg button').forEach(b => b.classList.toggle('on', b.dataset.op === curOp));
+  paint();
+  document.querySelectorAll('#seg button').forEach(b => b.onclick = () => { curOp = b.dataset.op; paint(); });
+  $('#qm').onclick = () => { const q = $('#qty'); q.value = Math.max(1, (+q.value || 1) - 1); };
+  $('#qp').onclick = () => { const q = $('#qty'); q.value = (+q.value || 0) + 1; };
+  $('#bX').onclick = () => { cur = null; showCard(); };
+  $('#bOk').onclick = () => {
+    const qty = parseInt($('#qty').value, 10);
+    if (!qty || qty < 1) return toast('اكتب كمية صحيحة', 1);
+    if (curOp !== 'add' && qty > m) return toast('الرصيد الشخصي لا يكفي', 1);
+    queue.push({ id: crypto.randomUUID(), device: cfg.dev || 'mobile', sku: cur.sku, op: curOp, qty, note: 'من الموبايل', at: new Date().toISOString() });
+    LS.set('kg_queue', queue);
+    toast('تم الحفظ ✅'); cur = null; $('#manual').value = ''; showCard(); status(); sync(true);
+  };
+}
+function lookup(code) {
+  const p = find(code);
+  if (p) { cur = p; showCard(); } else { cur = null; showCard(); toast('الكود ' + code + ' غير موجود في القائمة', 1); }
+}
+async function startCam() {
+  if (!('BarcodeDetector' in window)) return toast('المتصفح لا يدعم المسح، اكتب الكود يدوياً', 1);
+  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }); }
+  catch (e) { return toast('الكاميرا غير متاحة: ' + e.message, 1); }
+  const v = $('#vid'); v.srcObject = stream; v.hidden = false; await v.play();
+  const det = new BarcodeDetector({ formats: ['code_128', 'code_39', 'ean_13', 'ean_8', 'upc_a', 'upc_e', 'qr_code'] });
+  timer = setInterval(async () => {
+    try { const r = await det.detect(v); if (r.length) { navigator.vibrate && navigator.vibrate(60); stopCam(); lookup(r[0].rawValue); } } catch {}
+  }, 250);
+  $('#bCam').textContent = '⏹ إيقاف الكاميرا';
+}
+function stopCam() {
+  clearInterval(timer); if (stream) stream.getTracks().forEach(t => t.stop()); stream = null;
+  $('#vid').hidden = true; $('#bCam').textContent = '📷 مسح بالكاميرا';
+}
+$('#bCam').onclick = () => stream ? stopCam() : startCam();
+$('#bGo').onclick = () => { const v = $('#manual').value; if (v.trim()) lookup(v); };
+$('#manual').onkeydown = e => { if (e.key === 'Enter') $('#bGo').click(); };
+$('#bSync').onclick = () => sync(false);
+$('#bSet').onclick = () => { $('#cfgBox').hidden = !$('#cfgBox').hidden; };
+$('#cSave').onclick = () => {
+  cfg = { url: $('#cUrl').value.trim(), key: $('#cKey').value.trim(), pass: $('#cPass').value, dev: $('#cDev').value.trim() };
+  LS.set('kg_cfg', cfg); $('#cfgBox').hidden = true; sync(false);
+};
+$('#cUrl').value = cfg.url || ''; $('#cKey').value = cfg.key || ''; $('#cPass').value = cfg.pass || ''; $('#cDev').value = cfg.dev || '';
+if (!cfg.url) $('#cfgBox').hidden = false;
+window.addEventListener('online', () => sync(true));
+window.addEventListener('offline', status);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(true); });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+status(); sync(true);
+</script>
+</body>
+</html>
